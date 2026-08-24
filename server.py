@@ -19,7 +19,6 @@ TIME_RE = re.compile(
 
 VERSION_RE = re.compile(r"^[1-9][0-9]*$")
 
-# Replay cache.
 REPLAYS = {}
 
 
@@ -63,7 +62,7 @@ def canonical_version(value):
         return False
 
     try:
-        return int(value) <= SAFE_INT
+        return 0 < int(value) <= SAFE_INT
     except Exception:
         return False
 
@@ -72,9 +71,9 @@ def parse_time(value):
     if not isinstance(value, str):
         return None
 
-    match = TIME_RE.fullmatch(value)
+    m = TIME_RE.fullmatch(value)
 
-    if match is None:
+    if m is None:
         return None
 
     (
@@ -86,7 +85,7 @@ def parse_time(value):
         second,
         fraction,
         offset,
-    ) = match.groups()
+    ) = m.groups()
 
     year = int(year)
     month = int(month)
@@ -95,10 +94,11 @@ def parse_time(value):
     minute = int(minute)
     second = int(second)
 
-    if fraction is None:
-        microsecond = 0
-    else:
-        microsecond = int(fraction.ljust(3, "0")) * 1000
+    microsecond = (
+        0
+        if fraction is None
+        else int(fraction.ljust(3, "0")) * 1000
+    )
 
     if offset == "Z":
         tz = timezone.utc
@@ -147,13 +147,6 @@ def valid_range(value):
     )
 
 
-def valid_digest(value):
-    return (
-        isinstance(value, str)
-        and len(value) > 0
-    )
-
-
 def valid_policy(policy):
     if not isinstance(policy, dict):
         return False
@@ -169,13 +162,19 @@ def valid_policy(policy):
         "minImprovement",
     }
 
-    if set(policy.keys()) != required:
+    if not required.issubset(policy.keys()):
         return False
 
-    if not valid_digest(policy["datasetDigest"]):
+    if (
+        not isinstance(policy["datasetDigest"], str)
+        or not policy["datasetDigest"]
+    ):
         return False
 
-    if not valid_digest(policy["schemaDigest"]):
+    if (
+        not isinstance(policy["schemaDigest"], str)
+        or not policy["schemaDigest"]
+    ):
         return False
 
     if not safe_nonnegative_int(
@@ -194,7 +193,9 @@ def valid_policy(policy):
     ):
         return False
 
-    for name, floor in policy["requiredSlices"].items():
+    for name, floor in policy[
+        "requiredSlices"
+    ].items():
         if not isinstance(name, str):
             return False
 
@@ -220,11 +221,34 @@ def valid_policy(policy):
     return True
 
 
-def valid_evaluation_shape(evaluation):
-    if not isinstance(evaluation, dict):
-        return False
+def gate_version(version, as_of, policy):
+    codes = set()
 
-    return set(evaluation.keys()) == {
+    if not isinstance(version, dict):
+        return codes
+
+    version_id = version.get("version")
+
+    if not canonical_version(version_id):
+        if isinstance(version_id, str):
+            codes.add("INVALID_VERSION")
+        return codes
+
+    # --------------------------------------------------------
+    # Evaluation
+    # --------------------------------------------------------
+
+    if "evaluation" not in version:
+        codes.add("MISSING_EVALUATION")
+        return codes
+
+    evaluation = version["evaluation"]
+
+    if not isinstance(evaluation, dict):
+        codes.add("MISSING_EVALUATION")
+        return codes
+
+    required_eval = {
         "createdAt",
         "artifactDigest",
         "datasetDigest",
@@ -235,54 +259,15 @@ def valid_evaluation_shape(evaluation):
         "slices",
     }
 
-
-def valid_version_shape(version):
-    if not isinstance(version, dict):
-        return False
-
-    if set(version.keys()) != {
-        "version",
-        "artifactDigest",
-        "tags",
-        "evaluation",
-    }:
-        return False
-
-    if not isinstance(
-        version["artifactDigest"],
-        str,
+    if not required_eval.issubset(
+        evaluation.keys()
     ):
-        return False
-
-    if not isinstance(version["tags"], dict):
-        return False
-
-    evaluation = version["evaluation"]
-
-    if evaluation is None:
-        return True
-
-    return valid_evaluation_shape(evaluation)
-
-
-def gate_version(version, as_of, policy):
-    codes = set()
-
-    version_id = version.get("version")
-
-    if not canonical_version(version_id):
-        codes.add("INVALID_VERSION")
-        return codes
-
-    if not valid_version_shape(version):
-        codes.add("INVALID_VERSION")
-        return codes
-
-    evaluation = version["evaluation"]
-
-    if evaluation is None:
         codes.add("MISSING_EVALUATION")
         return codes
+
+    # --------------------------------------------------------
+    # Timestamp
+    # --------------------------------------------------------
 
     created = parse_time(
         evaluation["createdAt"]
@@ -290,22 +275,24 @@ def gate_version(version, as_of, policy):
 
     if created is None:
         codes.add("INVALID_TIMESTAMP")
+    elif created > as_of:
+        codes.add("FUTURE_EVALUATION")
     else:
-        if created > as_of:
-            codes.add("FUTURE_EVALUATION")
-        else:
-            age = (
-                as_of - created
-            ).total_seconds()
+        age = (
+            as_of - created
+        ).total_seconds()
 
-            if age > policy["maxAgeSeconds"]:
-                codes.add("STALE_EVALUATION")
+        if age > policy["maxAgeSeconds"]:
+            codes.add("STALE_EVALUATION")
+
+    # --------------------------------------------------------
+    # Metrics
+    # --------------------------------------------------------
 
     accuracy = evaluation["accuracy"]
     latency = evaluation["latencyMs"]
     size = evaluation["sizeBytes"]
 
-    # All three must be finite.
     if (
         not finite(accuracy)
         or not finite(latency)
@@ -329,26 +316,34 @@ def gate_version(version, as_of, policy):
         ):
             codes.add("METRIC_RANGE")
 
-    # Evidence lineage.
+    # --------------------------------------------------------
+    # Lineage
+    # --------------------------------------------------------
+
+    artifact = version.get("artifactDigest")
+
     if (
-        evaluation["artifactDigest"]
-        != version["artifactDigest"]
+        not isinstance(artifact, str)
+        or evaluation.get("artifactDigest") != artifact
     ):
         codes.add("ARTIFACT_MISMATCH")
 
     if (
-        evaluation["datasetDigest"]
+        evaluation.get("datasetDigest")
         != policy["datasetDigest"]
     ):
         codes.add("DATASET_MISMATCH")
 
     if (
-        evaluation["schemaDigest"]
+        evaluation.get("schemaDigest")
         != policy["schemaDigest"]
     ):
         codes.add("SCHEMA_MISMATCH")
 
-    # Aggregate gates.
+    # --------------------------------------------------------
+    # Aggregate gates
+    # --------------------------------------------------------
+
     if (
         finite(accuracy)
         and 0 <= float(accuracy) <= 1
@@ -373,16 +368,23 @@ def gate_version(version, as_of, policy):
     ):
         codes.add("SIZE_LIMIT")
 
-    # Required slices.
-    slices = evaluation["slices"]
+    # --------------------------------------------------------
+    # Required slices
+    # --------------------------------------------------------
+
+    slices = evaluation.get("slices")
 
     if not isinstance(slices, dict):
-        for name in policy["requiredSlices"]:
+        for name in policy[
+            "requiredSlices"
+        ]:
             codes.add(
                 f"MISSING_SLICE:{name}"
             )
     else:
-        for name, floor in policy["requiredSlices"].items():
+        for name, floor in policy[
+            "requiredSlices"
+        ].items():
 
             if name not in slices:
                 codes.add(
@@ -413,77 +415,94 @@ def gate_version(version, as_of, policy):
 
 
 def rank_key(version):
-    evaluation = version["evaluation"]
+    e = version["evaluation"]
 
     return (
-        -float(evaluation["accuracy"]),
-        float(evaluation["latencyMs"]),
-        int(evaluation["sizeBytes"]),
+        -float(e["accuracy"]),
+        float(e["latencyMs"]),
+        int(e["sizeBytes"]),
         int(version["version"]),
     )
 
 
-def build_failed_gates(failed):
+def failed_output(failed):
     return {
         version: sorted_codes(codes)
         for version, codes in sorted(
             failed.items(),
-            key=lambda item: utf8(item[0]),
+            key=lambda x: utf8(x[0]),
         )
     }
 
 
-def invalid_response():
-    return JSONResponse(
-        {"error": "INVALID_INPUT"},
-        status_code=400,
-    )
-
-
 @app.post("/promote")
 async def promote(request: Request):
+
     try:
         body = await request.json()
     except Exception:
-        return invalid_response()
+        return JSONResponse(
+            {"error": "INVALID_INPUT"},
+            status_code=400,
+        )
 
     if not isinstance(body, dict):
-        return invalid_response()
+        return JSONResponse(
+            {"error": "INVALID_INPUT"},
+            status_code=400,
+        )
 
-    # Exact top-level request shape.
-    if set(body.keys()) != {
-        "asOf",
-        "championVersion",
-        "policy",
-        "versions",
-    }:
-        return invalid_response()
+    # Explicitly specified INVALID_INPUT cases.
+    if "policy" not in body:
+        return JSONResponse(
+            {"error": "INVALID_INPUT"},
+            status_code=400,
+        )
 
     if not isinstance(
-        body["championVersion"],
+        body.get("versions"),
+        list,
+    ):
+        return JSONResponse(
+            {"error": "INVALID_INPUT"},
+            status_code=400,
+        )
+
+    if not isinstance(
+        body.get("championVersion"),
         str,
     ):
-        return invalid_response()
+        return JSONResponse(
+            {"error": "INVALID_INPUT"},
+            status_code=400,
+        )
+
+    if "asOf" not in body:
+        return JSONResponse(
+            {"error": "INVALID_INPUT"},
+            status_code=400,
+        )
 
     as_of = parse_time(body["asOf"])
 
     if as_of is None:
-        return invalid_response()
+        return JSONResponse(
+            {"error": "INVALID_INPUT"},
+            status_code=400,
+        )
 
     policy = body["policy"]
 
     if not valid_policy(policy):
-        return invalid_response()
-
-    versions = body["versions"]
-
-    if not isinstance(versions, list):
-        return invalid_response()
+        return JSONResponse(
+            {"error": "INVALID_INPUT"},
+            status_code=400,
+        )
 
     champion = body["championVersion"]
 
     # --------------------------------------------------------
-    # Replay identical request.
+    # Exact replay
     # --------------------------------------------------------
 
     fingerprint = compact(body)
@@ -494,58 +513,52 @@ async def promote(request: Request):
         )
 
     # --------------------------------------------------------
-    # Process every version occurrence.
+    # Version processing
     # --------------------------------------------------------
 
     failed = {}
-    canonical_versions = []
     seen = set()
+    valid_versions = []
 
-    for version in versions:
+    for version in body["versions"]:
+
         if not isinstance(version, dict):
-            # There is no valid version identifier to attach
-            # a failedGates entry to.
             continue
 
         version_id = version.get("version")
 
-        # Noncanonical version.
+        # Every noncanonical occurrence is rejected.
         if not canonical_version(version_id):
             if isinstance(version_id, str):
                 failed.setdefault(
                     version_id,
                     set(),
-                ).add("INVALID_VERSION")
+                ).add(
+                    "INVALID_VERSION"
+                )
             continue
 
-        # Duplicate occurrence.
+        # Every duplicate occurrence is rejected.
         if version_id in seen:
             failed.setdefault(
                 version_id,
                 set(),
-            ).add("DUPLICATE_VERSION")
+            ).add(
+                "DUPLICATE_VERSION"
+            )
             continue
 
         seen.add(version_id)
 
-        # Malformed version object.
-        if not valid_version_shape(version):
-            failed.setdefault(
-                version_id,
-                set(),
-            ).add("INVALID_VERSION")
-            continue
-
-        canonical_versions.append(version)
+        valid_versions.append(version)
 
     # --------------------------------------------------------
-    # Apply all evidence/gates.
+    # Evidence gates
     # --------------------------------------------------------
 
     eligible = []
 
-    for version in canonical_versions:
-        version_id = version["version"]
+    for version in valid_versions:
 
         codes = gate_version(
             version,
@@ -555,15 +568,25 @@ async def promote(request: Request):
 
         if codes:
             failed.setdefault(
-                version_id,
+                version["version"],
                 set(),
             ).update(codes)
         else:
             eligible.append(version)
 
     # --------------------------------------------------------
-    # Champion evidence must be valid.
+    # Rank eligible versions
     # --------------------------------------------------------
+
+    ranked = sorted(
+        eligible,
+        key=rank_key,
+    )
+
+    eligible_ids = [
+        v["version"]
+        for v in ranked
+    ]
 
     champion_obj = None
 
@@ -572,24 +595,15 @@ async def promote(request: Request):
             champion_obj = version
             break
 
-    eligible_sorted = sorted(
-        eligible,
-        key=rank_key,
-    )
-
-    eligible_ids = [
-        version["version"]
-        for version in eligible_sorted
-    ]
-
-    # Invalid champion => block, null selection.
+    # Invalid champion evidence => block.
     if champion_obj is None:
+
         response = {
             "action": "block",
             "championVersion": champion,
             "selectedVersion": None,
             "eligibleVersions": eligible_ids,
-            "failedGates": build_failed_gates(
+            "failedGates": failed_output(
                 failed
             ),
             "aliasMutation": None,
@@ -601,23 +615,28 @@ async def promote(request: Request):
         return JSONResponse(response)
 
     # --------------------------------------------------------
-    # Winner.
+    # Selection
     # --------------------------------------------------------
-
-    best = eligible_sorted[0]
 
     selected = champion_obj
     action = "retain"
     alias_mutation = None
 
+    # Best eligible candidate is the ranked winner.
+    best = ranked[0]
+
     if best["version"] != champion:
 
         champion_accuracy = float(
-            champion_obj["evaluation"]["accuracy"]
+            champion_obj["evaluation"][
+                "accuracy"
+            ]
         )
 
         challenger_accuracy = float(
-            best["evaluation"]["accuracy"]
+            best["evaluation"][
+                "accuracy"
+            ]
         )
 
         improvement = round(
@@ -626,12 +645,11 @@ async def promote(request: Request):
             12,
         )
 
-        if (
-            improvement
-            >= float(policy["minImprovement"])
+        if improvement >= float(
+            policy["minImprovement"]
         ):
-            action = "promote"
             selected = best
+            action = "promote"
 
             alias_mutation = {
                 "alias": "champion",
@@ -643,14 +661,13 @@ async def promote(request: Request):
         "championVersion": champion,
         "selectedVersion": selected["version"],
         "eligibleVersions": eligible_ids,
-        "failedGates": build_failed_gates(
+        "failedGates": failed_output(
             failed
         ),
         "aliasMutation": alias_mutation,
         "evidence": selected["evaluation"],
     }
 
-    # Identical replay returns the exact same response.
     REPLAYS[fingerprint] = response
 
     return JSONResponse(response)
